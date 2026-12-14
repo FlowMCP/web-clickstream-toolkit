@@ -1,36 +1,42 @@
-import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
 
 //
 // ClickstreamHealth
 // -----------------
-// Preflight for the Parquet folder: is the folder reachable, which languages and
-// months are there, are months missing in between, are all files recorded in the
-// manifest of their language, and how old is the newest month? It never throws
-// for the state of the folder; an unreachable folder is a successful red report
-// with a `situation` the caller turns into its own message. Reports carry the
-// folder name only, never the full path.
+// Preflight for the clickstream data folder: is the folder reachable, which
+// language databases (clickstream-<lang>.duckdb) are there, which months does
+// each hold, are months missing in between, and how old is the newest month?
+// Every file is opened read-only for a moment, with file access switched off.
+// It never throws for the state of the folder; an unreachable folder is a
+// successful red report with a `situation` the caller turns into its own
+// message. Reports carry the folder name only, never a path, and never a raw
+// DuckDB message (those name the full path).
 //
-// The folder is usually a link in the FlowMCP resources folder that points to an
-// external drive. A link whose target is gone means the drive is not connected.
+// The folder is usually a link in the FlowMCP resources folder. A link whose
+// target is gone means the data folder (or the drive it lies on) is not there.
 //
-// situation: null | 'folderMissing' | 'driveMissing' | 'notAFolder' | 'noData'
-// warnings:  'stale' | 'gaps' | 'unverified' | 'yearFiles' (any combination)
+// situation: null | 'folderMissing' | 'targetMissing' | 'notAFolder' | 'noData' | 'unreadable'
+// warnings:  'stale' | 'gaps' | 'unreadable' (any combination)
+// unreadable reasons: 'busy' (another process writes the file, e.g. the monthly
+//                     update) | 'layout' (built by another toolkit version) |
+//                     'mismatch' (the file holds another language) | 'broken'
 //
 
 const DAY_MS = 86400000
-const LANGUAGE = /^[a-z]{2,3}$/
-const MONTH_FILE = /^([0-9]{4}-[0-9]{2})\.parquet$/
-const MANIFEST = 'manifest.json'
-const SUMMARY = 'summary'
-const YEAR_FILE = /^([0-9]{4})\.parquet$/
+const DATABASE = /^clickstream-([a-z]{2,3})\.duckdb$/
+const LAYOUT = '1'
 
 
 export class ClickstreamHealth {
-    static check( { folder, staleAfterDays, nowMs } ) {
+    static async check( { DuckDBInstance, folder, staleAfterDays, nowMs } ) {
+        const validDuck = DuckDBInstance !== null && DuckDBInstance !== undefined && typeof DuckDBInstance.create === 'function'
+        if( !validDuck ) {
+            throw new Error( 'CS-HEALTH-004: DuckDBInstance must be the DuckDBInstance class of @duckdb/node-api' )
+        }
         if( typeof folder !== 'string' || !folder.startsWith( '/' ) ) {
-            throw new Error( 'CS-HEALTH-001: folder must be the absolute path of the Parquet folder' )
+            throw new Error( 'CS-HEALTH-001: folder must be the absolute path of the clickstream data folder' )
         }
         if( !Number.isInteger( staleAfterDays ) || staleAfterDays < 1 ) {
             throw new Error( 'CS-HEALTH-002: staleAfterDays must be an integer >= 1' )
@@ -42,16 +48,27 @@ export class ClickstreamHealth {
         const name = basename( folder )
         const { state } = ClickstreamHealth.#folderState( { folder } )
         if( state !== 'folder' ) {
-            return ClickstreamHealth.#red( { name, situation: state } )
+            return ClickstreamHealth.#red( { name, situation: state, unreadable: [] } )
         }
 
-        const languages = readdirSync( folder )
-            .filter( ( entry ) => LANGUAGE.test( entry ) )
-            .sort()
-            .map( ( lang ) => ClickstreamHealth.#language( { folder, lang } ) )
-            .filter( ( language ) => language.months > 0 )
+        const files = readdirSync( folder )
+            .map( ( entry ) => DATABASE.exec( entry ) )
+            .filter( ( match ) => match !== null )
+            .map( ( match ) => ( { lang: match[ 1 ], file: join( folder, match[ 0 ] ) } ) )
+            .sort( ( a, b ) => a.lang.localeCompare( b.lang ) )
+        const inspected = await files
+            .reduce( ( chain, entry ) => chain.then( async ( list ) => {
+                const result = await ClickstreamHealth.#language( { DuckDBInstance, lang: entry.lang, file: entry.file } )
+
+                return list.concat( [ result ] )
+            } ), Promise.resolve( [] ) )
+        const unreadable = inspected
+            .filter( ( entry ) => entry.reason !== undefined )
+            .map( ( entry ) => ( { lang: entry.lang, reason: entry.reason } ) )
+        const languages = inspected
+            .filter( ( entry ) => entry.reason === undefined && entry.months > 0 )
         if( languages.length === 0 ) {
-            return ClickstreamHealth.#red( { name, situation: 'noData' } )
+            return ClickstreamHealth.#red( { name, situation: unreadable.length > 0 ? 'unreadable' : 'noData', unreadable } )
         }
 
         const newestMonth = languages
@@ -62,8 +79,7 @@ export class ClickstreamHealth {
         const warnings = [
             [ 'stale', dataAgeDays > staleAfterDays ],
             [ 'gaps', languages.some( ( language ) => language.gaps.length > 0 ) ],
-            [ 'unverified', languages.some( ( language ) => language.unverified.length > 0 ) ],
-            [ 'yearFiles', languages.some( ( language ) => language.outdatedYears.length > 0 ) ]
+            [ 'unreadable', unreadable.length > 0 ]
         ]
             .filter( ( [ , active ] ) => active )
             .map( ( [ warning ] ) => warning )
@@ -76,7 +92,8 @@ export class ClickstreamHealth {
             newestMonth,
             dataAgeDays,
             staleAfterDays,
-            languages
+            languages,
+            unreadable
         }
 
         return report
@@ -90,7 +107,7 @@ export class ClickstreamHealth {
         }
         const target = ClickstreamHealth.#try( { read: () => statSync( folder ) } )
         if( target === null ) {
-            return { state: 'driveMissing' }
+            return { state: 'targetMissing' }
         }
         if( !target.isDirectory() ) {
             return { state: 'notAFolder' }
@@ -100,82 +117,69 @@ export class ClickstreamHealth {
     }
 
 
-    static #language( { folder, lang } ) {
-        const path = join( folder, lang )
-        const entries = ClickstreamHealth.#try( { read: () => readdirSync( path ) } )
-        const files = entries === null ? [] : entries
-        const months = files
-            .map( ( entry ) => MONTH_FILE.exec( entry ) )
-            .filter( ( match ) => match !== null )
-            .map( ( match ) => match[ 1 ] )
-            .sort()
-        const { manifest } = ClickstreamHealth.#manifest( { path } )
-        const recorded = manifest === null ? {} : manifest.months
-        const unverified = months.filter( ( month ) => recorded[ month ] === undefined )
-        const bytes = months
-            .map( ( month ) => statSync( join( path, `${month}.parquet` ) ).size )
-            .reduce( ( sum, size ) => sum + size, 0 )
-        const first = months.length === 0 ? null : months[ 0 ]
-        const last = months.length === 0 ? null : months[ months.length - 1 ]
-        const gaps = first === null ? [] : ClickstreamHealth.#gaps( { months, first, last } )
-        const lastEntry = last === null ? undefined : recorded[ last ]
-        const { yearFiles, outdatedYears } = ClickstreamHealth.#yearFiles( { path, months, manifest } )
+    // Opens one database read-only and reads its language, layout and months.
+    static async #language( { DuckDBInstance, lang, file } ) {
+        const megabytes = Math.round( statSync( file ).size / 1000000 )
+        const read = await ClickstreamHealth.#readDatabase( { DuckDBInstance, file } )
+            .then( ( data ) => ( { data } ) )
+            .catch( ( error ) => ( { reason: /lock/i.test( String( error.message ) ) ? 'busy' : 'broken' } ) )
+        if( read.reason !== undefined ) {
+            return { lang, reason: read.reason }
+        }
+        const { info, months } = read.data
+        if( info[ 'layout' ] !== LAYOUT ) {
+            return { lang, reason: 'layout' }
+        }
+        if( info[ 'lang' ] !== lang ) {
+            return { lang, reason: 'mismatch' }
+        }
 
+        const list = months.map( ( row ) => row.month )
+        const first = list.length === 0 ? null : list[ 0 ]
+        const last = list.length === 0 ? null : list[ list.length - 1 ]
+        const gaps = first === null ? [] : ClickstreamHealth.#gaps( { months: list, first, last } )
+        const lastRow = list.length === 0 ? null : months[ months.length - 1 ]
         const language = {
             lang,
-            months: months.length,
+            months: list.length,
             first,
             last,
             gaps,
-            unverified,
-            megabytes: Math.round( bytes / 1048576 ),
-            yearFiles,
-            outdatedYears,
-            lastMonth: lastEntry === undefined ? null : { rows: lastEntry.rows, clicks: lastEntry.clicks, articles: lastEntry.articles }
+            megabytes,
+            lastMonth: lastRow === null ? null : { rows: Number( lastRow.rows ), clicks: Number( lastRow.clicks ), articles: Number( lastRow.articles ) }
         }
 
         return language
     }
 
 
-    // A year is outdated when its year file is missing or the manifest does not
-    // record it with exactly the months of that year that are present now.
-    static #yearFiles( { path, months, manifest } ) {
-        const entries = ClickstreamHealth.#try( { read: () => readdirSync( join( path, SUMMARY ) ) } )
-        const present = new Set( ( entries === null ? [] : entries )
-            .map( ( entry ) => YEAR_FILE.exec( entry ) )
-            .filter( ( match ) => match !== null )
-            .map( ( match ) => match[ 1 ] ) )
-        const recorded = manifest === null || manifest.summaries === undefined || manifest.summaries === null ? {} : manifest.summaries
-        const byYear = months
-            .reduce( ( map, month ) => {
-                const year = month.slice( 0, 4 )
-                map[ year ] = ( map[ year ] === undefined ? [] : map[ year ] ).concat( [ month ] )
-
-                return map
-            }, {} )
-        const outdatedYears = Object.keys( byYear )
-            .sort()
-            .filter( ( year ) => {
-                const entry = recorded[ year ]
-                const matches = entry !== undefined && Array.isArray( entry.months ) && entry.months.join( ',' ) === byYear[ year ].join( ',' )
-
-                return !present.has( year ) || !matches
+    static async #readDatabase( { DuckDBInstance, file } ) {
+        const instance = await DuckDBInstance.create( file, { access_mode: 'READ_ONLY' } )
+        const connection = await instance.connect()
+        const data = await ClickstreamHealth.#readTables( { connection } )
+            .finally( () => {
+                connection.closeSync()
+                instance.closeSync()
             } )
 
-        return { yearFiles: present.size, outdatedYears }
+        return data
     }
 
 
-    static #manifest( { path } ) {
-        const text = ClickstreamHealth.#try( { read: () => readFileSync( join( path, MANIFEST ), 'utf8' ) } )
-        if( text === null ) {
-            return { manifest: null }
-        }
-        const parsed = ClickstreamHealth.#try( { read: () => JSON.parse( text ) } )
-        const valid = parsed !== null && typeof parsed === 'object' && parsed.months !== null && typeof parsed.months === 'object'
+    static async #readTables( { connection } ) {
+        await connection.run( "SET threads = 1; SET memory_limit = '256MB'; SET enable_external_access = false" )
+        const infoRows = ( await connection.runAndReadAll( 'SELECT key, value FROM info' ) ).getRowObjectsJson()
+        const info = infoRows
+            .reduce( ( map, row ) => {
+                map[ row.key ] = row.value
 
-        return { manifest: valid ? parsed : null }
+                return map
+            }, {} )
+        const months = info[ 'layout' ] !== LAYOUT
+            ? []
+            : ( await connection.runAndReadAll( "SELECT strftime( month, '%Y-%m' ) AS month, rows, clicks, articles FROM months ORDER BY month" ) ).getRowObjectsJson()
+
+        return { info, months }
     }
 
 
@@ -206,7 +210,7 @@ export class ClickstreamHealth {
     }
 
 
-    static #red( { name, situation } ) {
+    static #red( { name, situation, unreadable } ) {
         const report = {
             status: 'red',
             situation,
@@ -215,7 +219,8 @@ export class ClickstreamHealth {
             newestMonth: null,
             dataAgeDays: null,
             staleAfterDays: null,
-            languages: []
+            languages: [],
+            unreadable
         }
 
         return report

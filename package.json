@@ -1,8 +1,8 @@
 {
     "name": "web-clickstream-toolkit",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "type": "module",
-    "description": "FlowMCP add-on: the monthly Wikipedia clickstream as local Parquet files per language — where the readers of an article come from (search engines, other sites, other articles), how that changed over the years and where they go next, offline and without a server",
+    "description": "FlowMCP add-on: the monthly Wikipedia clickstream as one local DuckDB file per language — where the readers of an article come from (search engines, other sites, other articles), how that changed over the years and where they go next, offline and without a server",
     "main": "src/index.mjs",
     "license": "MIT",
     "author": "FlowMCP",

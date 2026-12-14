@@ -24,31 +24,34 @@ methods return `{ found: false, missing: 'language' | 'month' | 'article', ... }
 | Code | Meaning |
 |------|---------|
 | CS-QUERY-001 | connection is not an open DuckDB connection |
-| CS-QUERY-002 | folder is not an absolute path |
+| CS-QUERY-002 | retired in 0.2.0 (the queries no longer take a folder) |
 | CS-QUERY-003 | the URL points to another language than `lang` |
 | CS-QUERY-004 | `from` lies after `to` |
 | CS-QUERY-005 | limit outside 1..500 |
+| CS-QUERY-006 | the database holds another language than `lang` |
+| CS-QUERY-007 | the database has another layout than this toolkit reads |
+| CS-QUERY-008 | an id in the database is not a whole number |
 
-## Conversion — `CS-BUILD-*` (`ClickstreamConverter`)
+## Database — `CS-DB-*` (`ClickstreamDatabase`)
 
 | Code | Meaning |
 |------|---------|
-| CS-BUILD-001 | connection is not an open DuckDB connection |
-| CS-BUILD-002 | source is not a file path |
-| CS-BUILD-003 | target is not a file path |
-| CS-BUILD-004 | rowGroupSize outside 1000..1000000 |
-| CS-BUILD-005 | source holds no rows |
-| CS-BUILD-006 | rows with an empty field |
-| CS-BUILD-007 | rows with a type other than `link`, `external`, `other` |
-| CS-BUILD-008 | the written file does not match the source (rows, clicks or articles) |
-| CS-BUILD-009 | year is not `YYYY` |
-| CS-BUILD-010 | sources and months of a year file are not lists of the same, non-zero length |
-| CS-BUILD-011 | a month does not belong to the year of the year file |
-| CS-BUILD-012 | expected is not `{ rows, clicks }` as integers |
-| CS-BUILD-013 | the year file does not match its months (rows, clicks or months) |
+| CS-DB-001 | connection is not an open DuckDB connection |
+| CS-DB-002 | source is not a file path |
+| CS-DB-003 | the database holds another language |
+| CS-DB-004 | the month is already in the database (a month is added once) |
+| CS-DB-005 | source holds no rows |
+| CS-DB-006 | rows with an empty field |
+| CS-DB-007 | rows with a type other than `link`, `external`, `other` |
+| CS-DB-008 | a pair has more clicks than the column holds (2,147,483,647) |
+| CS-DB-009 | the month in the database does not match the source (rows, clicks or articles); nothing of the month is kept |
+| CS-DB-010 | sorting the article table changed the number of articles; nothing is changed |
+| CS-DB-011 | note is not `{ sourceFile, sourceBytes, toolkitVersion }` |
+| CS-DB-012 | the database has another layout than this toolkit writes |
 
-A line with a wrong number of fields stops the conversion with DuckDB's own
-error message; no line is ever skipped.
+A line with a wrong number of fields stops the month with DuckDB's own error
+message; no line is ever skipped. The `CS-BUILD-*` codes of 0.1.0 (Parquet
+conversion) are retired with the conversion.
 
 ## Health — `CS-HEALTH-*` (`ClickstreamHealth`)
 
@@ -57,14 +60,17 @@ error message; no line is ever skipped.
 | CS-HEALTH-001 | folder is not an absolute path |
 | CS-HEALTH-002 | staleAfterDays is not an integer >= 1 |
 | CS-HEALTH-003 | nowMs is not a timestamp |
+| CS-HEALTH-004 | DuckDBInstance is not the DuckDBInstance class of `@duckdb/node-api` |
 
 Situations of a red report: `folderMissing` (the folder or link does not exist),
-`driveMissing` (the link exists but its target is gone: the external drive is not
-connected), `notAFolder`, `noData` (no `<lang>/<YYYY-MM>.parquet` file). Warnings of
-a green report: `stale` (newest month older than `staleAfterDays` after its end),
-`gaps` (months missing between the first and the last), `unverified` (a file
-without an entry in the manifest of its language), `yearFiles` (a year whose year
-file is missing or does not cover exactly the months of that year).
+`targetMissing` (the link exists but its target is gone), `notAFolder`, `noData`
+(no `clickstream-<lang>.duckdb` file, or no month in it), `unreadable` (every
+file failed to open, see `unreadable[]`). Warnings of a green report: `stale`
+(newest month older than `staleAfterDays` after its end), `gaps` (months missing
+between the first and the last), `unreadable` (at least one language file failed
+to open). Reasons in `unreadable[]`: `busy` (another process writes the file, for
+example the monthly update), `layout` (built by another toolkit version),
+`mismatch` (the file holds another language than its name says), `broken`.
 
 ## Scripts — `CS-SCRIPT-*` and `CS-DOWNLOAD-*`
 
@@ -72,10 +78,11 @@ file is missing or does not cover exactly the months of that year).
 |------|---------|
 | CS-SCRIPT-001 | a required environment variable is missing |
 | CS-SCRIPT-002 | CLICKSTREAM_MEMORY_LIMIT is not like `1GB` or `512MB` |
-| CS-SCRIPT-003 | threads, row group size or pause is not a whole number |
+| CS-SCRIPT-003 | threads or pause is not a whole number |
 | CS-SCRIPT-004 | no raw folder for a language (download first) |
 | CS-SCRIPT-005 | a requested month has no raw file |
 | CS-SCRIPT-006 | the DuckDB module cannot be loaded |
+| CS-SCRIPT-007 | the database failed its final count after a build |
 | CS-DOWNLOAD-001 | a required environment variable is missing |
 | CS-DOWNLOAD-002 | CLICKSTREAM_FROM or CLICKSTREAM_TO has the wrong form |
 | CS-DOWNLOAD-003 | a language code is not valid |

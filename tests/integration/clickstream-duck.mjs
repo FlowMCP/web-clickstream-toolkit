@@ -1,16 +1,16 @@
-// Integration check with a real DuckDB: convert two tiny months, then query them
-// through a linked folder with file access locked to that folder, the way the
-// FlowMCP schema opens it.
+// Integration check with a real DuckDB: build a database from two tiny raw months,
+// then query it the way the FlowMCP schema opens it (read-only, file access off,
+// configuration locked, through a linked folder) and run the health check.
 //
 //   CLICKSTREAM_DUCK_MODULE=/path/node_modules/@duckdb/node-api/lib/index.js npm run test:duck
 //
 // Tests run from the repository root; the workspace is git-ignored.
 
 import { strict as assert } from 'node:assert'
-import { lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { ClickstreamConverter, ClickstreamHealth, ClickstreamQuery } from '../../src/index.mjs'
+import { ClickstreamDatabase, ClickstreamHealth, ClickstreamQuery } from '../../src/index.mjs'
 
 
 const modulePath = process.env[ 'CLICKSTREAM_DUCK_MODULE' ]
@@ -19,12 +19,14 @@ if( modulePath === undefined || modulePath.length === 0 ) {
 }
 const { DuckDBInstance } = await import( modulePath )
 
-const home = join( process.cwd(), '.test-home', 'duck' )
+// Every run gets its own folder, so the database always starts empty and nothing is deleted.
+const home = join( process.cwd(), '.test-home', 'duck', new Date().toISOString().replaceAll( ':', '-' ) )
 const raw = join( home, 'raw', 'de' )
-const parquet = join( home, 'parquet' )
+const data = join( home, 'data' )
 const link = join( home, 'resources-link' )
+const file = join( data, 'clickstream-de.duckdb' )
 mkdirSync( raw, { recursive: true } )
-mkdirSync( join( parquet, 'de' ), { recursive: true } )
+mkdirSync( data, { recursive: true } )
 
 const MONTHS = {
     '2026-10': [
@@ -51,113 +53,111 @@ Object.entries( MONTHS )
         writeFileSync( join( raw, `clickstream-dewiki-${month}.tsv.gz` ), gzipSync( text ) )
     } )
 
-const builder = await DuckDBInstance.create( ':memory:' )
+const builder = await DuckDBInstance.create( file )
 const buildConnection = await builder.connect()
 await buildConnection.run( "SET threads = 1; SET memory_limit = '256MB'" )
+const prepared = await ClickstreamDatabase.prepare( { connection: buildConnection, lang: 'de' } )
+assert.equal( prepared.created, true )
 const results = await Object.keys( MONTHS )
     .reduce( ( chain, month ) => chain.then( async ( list ) => {
-        const result = await ClickstreamConverter.convertMonth( {
+        const name = `clickstream-dewiki-${month}.tsv.gz`
+        const result = await ClickstreamDatabase.appendMonth( {
             connection: buildConnection,
-            source: join( raw, `clickstream-dewiki-${month}.tsv.gz` ),
-            target: join( parquet, 'de', `${month}.parquet` ),
-            lang: 'de',
+            source: join( raw, name ),
             month,
-            rowGroupSize: 1000
+            note: { sourceFile: name, sourceBytes: 100, toolkitVersion: 'test' }
         } )
 
         return list.concat( [ result ] )
     } ), Promise.resolve( [] ) )
-const summaryFolder = join( parquet, 'de', 'summary' )
-mkdirSync( summaryFolder, { recursive: true } )
-const buildYear = async ( { months, buildWith } ) => {
-    const picked = results.filter( ( result ) => months.includes( result.month ) )
-    const summary = await ClickstreamConverter.summarizeYear( {
-        connection: buildWith,
-        sources: months.map( ( month ) => join( parquet, 'de', `${month}.parquet` ) ),
-        target: join( summaryFolder, '2026.parquet' ),
-        lang: 'de',
-        year: '2026',
-        months,
-        rowGroupSize: 1000,
-        expected: picked.reduce( ( sum, result ) => ( { rows: sum.rows + result.articles, clicks: sum.clicks + result.clicks } ), { rows: 0, clicks: 0 } )
-    } )
+assert.deepEqual( results.map( ( result ) => [ result.month, result.rows, result.clicks, result.articles, result.newArticles ] ), [
+    [ '2026-10', 6, 815, 4, 4 ],
+    [ '2026-11', 6, 1341, 4, 2 ]
+] )
+console.log( 'append   ok', JSON.stringify( results ) )
 
-    return summary
-}
-const partial = await buildYear( { months: [ '2026-10' ], buildWith: buildConnection } )
-console.log( 'year     ok (partial)', JSON.stringify( partial ) )
+const again = await ClickstreamDatabase.appendMonth( {
+    connection: buildConnection, source: join( raw, 'clickstream-dewiki-2026-11.tsv.gz' ), month: '2026-11',
+    note: { sourceFile: 'x', sourceBytes: 1, toolkitVersion: 'test' }
+} )
+    .then( () => 'accepted' )
+    .catch( ( error ) => error.message )
+assert.match( again, /CS-DB-004/ )
+console.log( 'twice    ok (a month is added only once)' )
 
+const sorted = await ClickstreamDatabase.sortArticles( { connection: buildConnection } )
+assert.equal( sorted.articles, 6 )
+const check = await ClickstreamDatabase.verify( { connection: buildConnection } )
+assert.deepEqual( check, { articles: 6, duplicateTitles: 0, months: 2, first: '2026-10', last: '2026-11', rows: 12, clicks: 2156, mismatches: [], ok: true } )
+const reopened = await ClickstreamDatabase.prepare( { connection: buildConnection, lang: 'de' } )
+assert.equal( reopened.created, false )
+await assert.rejects( ClickstreamDatabase.prepare( { connection: buildConnection, lang: 'en' } ), /CS-DB-003/ )
+console.log( 'verify   ok', JSON.stringify( check ) )
 buildConnection.closeSync()
 builder.closeSync()
 
-assert.equal( results[ 0 ].rows, 6 )
-assert.equal( results[ 0 ].clicks, 815 )
-assert.equal( results[ 0 ].bySource.search, 555 )
-assert.equal( results[ 1 ].byType.other, 11 )
-console.log( 'convert  ok', JSON.stringify( results.map( ( result ) => [ result.month, result.rows, result.clicks, result.articles ] ) ) )
+symlinkSync( data, link )
 
-const linkThere = ( () => { try { lstatSync( link ); return true } catch( error ) { return false } } )()
-if( !linkThere ) { symlinkSync( parquet, link ) }
-
-// Open the way the schema does: only the linked folder may be read, then lock.
-const instance = await DuckDBInstance.create( ':memory:' )
+// Open the way the schema does: read-only, no file access, configuration locked.
+const instance = await DuckDBInstance.create( join( link, 'clickstream-de.duckdb' ), { access_mode: 'READ_ONLY' } )
 const connection = await instance.connect()
-await connection.run( "SET threads = 1; SET memory_limit = '256MB'" )
-await connection.run( `SET allowed_directories = [ '${link}/' ]` )
-await connection.run( 'SET enable_external_access = false; SET lock_configuration = true' )
+await connection.run( "SET threads = 1; SET memory_limit = '256MB'; SET enable_external_access = false; SET lock_configuration = true" )
 
-const sources = await ClickstreamQuery.articleSources( { connection, folder: link, lang: 'de', month: 'latest', title: 'Berliner Mauer', limit: 5 } )
+const sources = await ClickstreamQuery.articleSources( { connection, lang: 'de', month: 'latest', title: 'Berliner Mauer', limit: 5 } )
 assert.equal( sources.month, '2026-11' )
 assert.equal( sources.total, 1100 )
 assert.equal( sources.sources.search.clicks, 900 )
-assert.equal( sources.referringArticles.top[ 0 ].article, 'DDR' )
+assert.deepEqual( sources.referringArticles.top, [ { article: 'DDR', type: 'link', clicks: 200, percent: 18.2 } ] )
 console.log( 'sources  ok', JSON.stringify( sources.sources.search ) )
 
-const quoted = await ClickstreamQuery.articleSources( { connection, folder: link, lang: 'de', month: '2026-10', title: '"Weird Al" Yankovic', limit: 5 } )
+const quoted = await ClickstreamQuery.articleSources( { connection, lang: 'de', month: '2026-10', title: '"Weird Al" Yankovic', limit: 5 } )
 assert.equal( quoted.total, 40 )
-const backslash = await ClickstreamQuery.articleSources( { connection, folder: link, lang: 'de', month: '2026-10', title: 'C:\\Programme', limit: 5 } )
+const backslash = await ClickstreamQuery.articleSources( { connection, lang: 'de', month: '2026-10', title: 'C:\\Programme', limit: 5 } )
 assert.equal( backslash.total, 15 )
 console.log( 'titles   ok', quoted.title, backslash.title )
 
-const history = await ClickstreamQuery.articleHistory( { connection, folder: link, lang: 'de', title: 'Berliner_Mauer', from: 'first', to: 'latest' } )
-assert.deepEqual( history.rows.map( ( row ) => [ row[ 0 ], row[ 1 ], row[ 2 ] ] ), [ [ '2026-10', 700, 500 ], [ '2026-11', 1100, 900 ] ] )
-assert.deepEqual( history.readFrom, { yearFiles: 1, monthFiles: 1 } )
+const history = await ClickstreamQuery.articleHistory( { connection, lang: 'de', title: 'Berliner_Mauer', from: 'first', to: 'latest' } )
+assert.deepEqual( history.rows.map( ( row ) => [ row[ 0 ], row[ 1 ], row[ 2 ], row[ 4 ], row[ 7 ] ] ), [ [ '2026-10', 700, 500, 80, 120 ], [ '2026-11', 1100, 900, 0, 200 ] ] )
 console.log( 'history  ok', JSON.stringify( history.summary ) )
 
-const rebuilder = await DuckDBInstance.create( ':memory:' )
-const rebuildConnection = await rebuilder.connect()
-await rebuildConnection.run( "SET threads = 1; SET memory_limit = '256MB'" )
-const full = await buildYear( { months: [ '2026-10', '2026-11' ], buildWith: rebuildConnection } )
-rebuildConnection.closeSync()
-rebuilder.closeSync()
-const fromYear = await ClickstreamQuery.articleHistory( { connection, folder: link, lang: 'de', title: 'Berliner_Mauer', from: 'first', to: 'latest' } )
-assert.deepEqual( fromYear.rows, history.rows )
-assert.deepEqual( fromYear.readFrom, { yearFiles: 1, monthFiles: 0 } )
-console.log( 'year     ok (full)', JSON.stringify( full ), 'same rows as the mixed read' )
-
-const next = await ClickstreamQuery.nextArticles( { connection, folder: link, lang: 'de', month: '2026-11', title: 'Berliner Mauer', limit: 2 } )
+const next = await ClickstreamQuery.nextArticles( { connection, lang: 'de', month: '2026-11', title: 'Berliner Mauer', limit: 2 } )
+assert.equal( next.views, 1100 )
 assert.equal( next.clicksOut, 211 )
 assert.equal( next.targetCount, 3 )
 assert.deepEqual( next.next.map( ( row ) => row.article ), [ 'DDR', 'Mauerfall' ] )
 console.log( 'next     ok', next.clickThroughPercent, '%' )
 
-const missing = await ClickstreamQuery.articleSources( { connection, folder: link, lang: 'de', month: '2026-11', title: 'Berliner mauer', limit: 5 } )
+const missing = await ClickstreamQuery.articleSources( { connection, lang: 'de', month: '2026-11', title: 'Berliner mauer', limit: 5 } )
 assert.equal( missing.missing, 'article' )
 assert.equal( missing.suggestions[ 0 ].title, 'Berliner_Mauer' )
+const quiet = await ClickstreamQuery.articleSources( { connection, lang: 'de', month: '2026-11', title: 'C:\\Programme', limit: 5 } )
+assert.equal( quiet.missing, 'article' )
 console.log( 'suggest  ok', JSON.stringify( missing.suggestions ) )
 
 const blocked = await connection.runAndReadAll( `SELECT * FROM read_csv( '${join( raw, 'clickstream-dewiki-2026-10.tsv.gz' )}' )` )
     .then( () => false )
     .catch( ( error ) => /Permission Error/.test( error.message ) )
 assert.equal( blocked, true )
-console.log( 'locked   ok (raw folder outside the link is refused)' )
+const unlocked = await connection.run( 'SET enable_external_access = true' )
+    .then( () => false )
+    .catch( () => true )
+assert.equal( unlocked, true )
+console.log( 'locked   ok (no file outside the database, configuration fixed)' )
+
+// The health check opens the file read-only as well and still reads it.
+const health = await ClickstreamHealth.check( { DuckDBInstance, folder: link, staleAfterDays: 40, nowMs: Date.parse( '2026-12-14T00:00:00Z' ) } )
+assert.equal( health.status, 'green' )
+assert.deepEqual( health.warnings, [] )
+assert.deepEqual( health.languages[ 0 ].lastMonth, { rows: 6, clicks: 1341, articles: 4 } )
+console.log( 'health   ok', JSON.stringify( health.languages[ 0 ] ) )
 connection.closeSync()
 instance.closeSync()
 
-const health = ClickstreamHealth.check( { folder: link, staleAfterDays: 40, nowMs: Date.parse( '2026-12-14T00:00:00Z' ) } )
-assert.equal( health.status, 'green' )
-// No manifest in this test: months and the year file are reported as not recorded.
-assert.deepEqual( health.warnings, [ 'unverified', 'yearFiles' ] )
-assert.equal( health.languages[ 0 ].yearFiles, 1 )
-console.log( 'health   ok', JSON.stringify( health.languages[ 0 ] ) )
+// A database of another language is not mixed in.
+renameSync( file, join( data, 'clickstream-en.duckdb' ) )
+const swapped = await ClickstreamHealth.check( { DuckDBInstance, folder: link, staleAfterDays: 40, nowMs: Date.parse( '2026-12-14T00:00:00Z' ) } )
+renameSync( join( data, 'clickstream-en.duckdb' ), file )
+assert.equal( swapped.situation, 'unreadable' )
+assert.deepEqual( swapped.unreadable, [ { lang: 'en', reason: 'mismatch' } ] )
+console.log( 'mismatch ok' )
 console.log( 'READY' )

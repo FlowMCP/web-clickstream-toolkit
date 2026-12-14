@@ -4,12 +4,14 @@ import { ArticleTitle } from './ArticleTitle.mjs'
 //
 // ClickstreamQuery
 // ----------------
-// Read-only questions against the monthly Parquet files that ClickstreamConverter
-// writes: <folder>/<lang>/<YYYY-MM>.parquet, each sorted by the requested
-// article (curr). A history also uses the year files
-// <folder>/<lang>/summary/<YYYY>.parquet for the months they cover.
-// Every method takes an open DuckDB connection (dependency injection), so the
-// caller decides memory, threads and which folder DuckDB may read.
+// Read-only questions against the database of one language that
+// ClickstreamDatabase builds: titles once in `articles`, the clicks as numbers in
+// `clicks`, sorted by month and inside a month by article. Every method takes an
+// open DuckDB connection to that file (dependency injection), so the caller opens
+// it read-only and decides memory, threads and file access.
+//
+// A question first turns the title into its number, then filters the clicks by
+// number and month; titles are looked up again only for the rows it returns.
 //
 // Where readers come from (prev) is reported in fixed categories:
 //   search            other-search       an external search engine
@@ -25,54 +27,64 @@ import { ArticleTitle } from './ArticleTitle.mjs'
 // bound; a missing article means it had no pair with 10 or more clicks.
 //
 
+const LAYOUT = '1'
 const MAX_LIMIT = 500
-const SOURCES = {
-    'other-search': 'search',
-    'other-external': 'externalSites',
-    'other-empty': 'noReferrer',
-    'other-internal': 'wikimediaProjects',
-    'other-other': 'other'
-}
+const SOURCES = [
+    [ -1, 'other-search', 'search' ],
+    [ -2, 'other-external', 'externalSites' ],
+    [ -3, 'other-empty', 'noReferrer' ],
+    [ -4, 'other-internal', 'wikimediaProjects' ],
+    [ -5, 'other-other', 'other' ]
+]
 const CATEGORIES = [ 'search', 'externalSites', 'noReferrer', 'wikimediaProjects', 'other', 'wikipediaLinks', 'wikipediaOther' ]
-const MONTH_FILE = /([0-9]{4}-[0-9]{2})\.parquet$/
-const YEAR_FILE = /\/summary\/[0-9]{4}\.parquet$/
 const SUGGESTIONS = 5
 
 
 export class ClickstreamQuery {
-    static async months( { connection, folder, lang } ) {
+    // The months the database holds, oldest first.
+    static async months( { connection, lang } ) {
         ClickstreamQuery.#assertConnection( { connection } )
-        ClickstreamQuery.#assertFolder( { folder } )
         ArticleTitle.language( { lang } )
-        const pattern = `${folder}/${lang}/*.parquet`
+        const { rows: info } = await ClickstreamQuery.#read( { connection, sql: 'SELECT key, value FROM info' } )
+        const stored = info
+            .reduce( ( map, row ) => {
+                map[ row.key ] = row.value
+
+                return map
+            }, {} )
+        if( stored[ 'lang' ] !== lang ) {
+            throw new Error( `CS-QUERY-006: the database holds language ${stored[ 'lang' ]}, not ${lang}` )
+        }
+        if( stored[ 'layout' ] !== LAYOUT ) {
+            throw new Error( `CS-QUERY-007: the database has layout ${stored[ 'layout' ]}, this toolkit reads layout ${LAYOUT}` )
+        }
         const { rows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT file FROM glob( ${ClickstreamQuery.#quote( { text: pattern } )} )`
+            sql: "SELECT strftime( month, '%Y-%m' ) AS month FROM months ORDER BY month"
         } )
-        const months = rows
-            .map( ( row ) => MONTH_FILE.exec( row.file ) )
-            .filter( ( match ) => match !== null )
-            .map( ( match ) => match[ 1 ] )
-            .sort()
+        const months = rows.map( ( row ) => row.month )
 
         return { lang, months }
     }
 
 
     // Where the readers of one article came from in one month.
-    static async articleSources( { connection, folder, lang, month, title, limit } ) {
+    static async articleSources( { connection, lang, month, title, limit } ) {
         ClickstreamQuery.#assertLimit( { limit } )
-        const prepared = await ClickstreamQuery.#prepare( { connection, folder, lang, month, title } )
+        const prepared = await ClickstreamQuery.#prepare( { connection, lang, month, title } )
         if( prepared.found === false ) { return prepared }
-        const { file, resolvedMonth, article } = prepared
+        const { resolvedMonth, article, id } = prepared
+        const { missing } = await ClickstreamQuery.#missing( { connection, lang, month: resolvedMonth, article, id } )
+        if( missing !== null ) { return missing }
 
         const { rows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT prev, type, n FROM read_parquet( ${ClickstreamQuery.#quote( { text: file } )} ) WHERE curr = $1 ORDER BY n DESC, prev`,
-            values: [ article ]
+            sql: `SELECT prev, type::VARCHAR AS type, n FROM clicks
+                WHERE month = ${ClickstreamQuery.#day( { month: resolvedMonth } )} AND curr = ${id}
+                ORDER BY n DESC, prev`
         } )
         if( rows.length === 0 ) {
-            const { suggestions } = await ClickstreamQuery.#suggest( { connection, file, article } )
+            const { suggestions } = await ClickstreamQuery.#suggest( { connection, month: resolvedMonth, article } )
 
             return { found: false, missing: 'article', lang, month: resolvedMonth, title: article, suggestions }
         }
@@ -80,7 +92,7 @@ export class ClickstreamQuery {
         const total = rows.reduce( ( sum, row ) => sum + Number( row.n ), 0 )
         const counts = rows
             .reduce( ( map, row ) => {
-                const { category } = ClickstreamQuery.#category( { prev: row.prev, type: row.type } )
+                const { category } = ClickstreamQuery.#category( { prev: Number( row.prev ), type: row.type } )
                 map[ category ] = map[ category ] + Number( row.n )
 
                 return map
@@ -91,15 +103,17 @@ export class ClickstreamQuery {
 
                 return map
             }, {} )
-        const articleRows = rows.filter( ( row ) => SOURCES[ row.prev ] === undefined )
-        const top = articleRows
-            .slice( 0, limit )
+        const articleRows = rows.filter( ( row ) => Number( row.prev ) > 0 )
+        const shownRows = articleRows.slice( 0, limit )
+        const { titles } = await ClickstreamQuery.#titles( { connection, ids: shownRows.map( ( row ) => Number( row.prev ) ) } )
+        const top = shownRows
             .map( ( row ) => ( {
-                article: row.prev,
+                article: titles[ Number( row.prev ) ],
                 type: row.type,
                 clicks: Number( row.n ),
                 percent: ClickstreamQuery.#percent( { part: Number( row.n ), whole: total } )
             } ) )
+            .sort( ( a, b ) => b.clicks - a.clicks || a.article.localeCompare( b.article ) )
 
         const result = {
             found: true,
@@ -116,11 +130,10 @@ export class ClickstreamQuery {
 
 
     // Readers of one article per month, split by source, over a range of months.
-    static async articleHistory( { connection, folder, lang, title, from, to } ) {
+    static async articleHistory( { connection, lang, title, from, to } ) {
         ClickstreamQuery.#assertConnection( { connection } )
-        ClickstreamQuery.#assertFolder( { folder } )
         const { article } = ClickstreamQuery.#article( { title, lang } )
-        const { months } = await ClickstreamQuery.months( { connection, folder, lang } )
+        const { months } = await ClickstreamQuery.months( { connection, lang } )
         if( months.length === 0 ) {
             return { found: false, missing: 'language', lang, title: article }
         }
@@ -133,44 +146,31 @@ export class ClickstreamQuery {
         if( inRange.length === 0 ) {
             return { found: false, missing: 'month', lang, title: article, month: `${first}..${last}`, available: ClickstreamQuery.#available( { months } ) }
         }
-
-        // A month covered by a year file is read from there, every other month from its month file.
-        const { byMonth: yearFileOf } = await ClickstreamQuery.#yearFiles( { connection, folder, lang } )
-        const fromYears = inRange.filter( ( month ) => yearFileOf[ month ] !== undefined )
-        const fromMonths = inRange.filter( ( month ) => yearFileOf[ month ] === undefined )
-        const yearFiles = fromYears
-            .map( ( month ) => yearFileOf[ month ] )
-            .filter( ( file, index, list ) => list.indexOf( file ) === index )
-        const categoryColumns = CATEGORIES.map( ( key ) => `"${key}"` ).join( ', ' )
-        const yearPart = fromYears.length === 0
-            ? []
-            : [ `SELECT month, total, ${categoryColumns}
-                FROM read_parquet( [ ${yearFiles.map( ( file ) => ClickstreamQuery.#quote( { text: file } ) ).join( ', ' )} ] )
-                WHERE curr = $1 AND month IN ( ${fromYears.map( ( month ) => `'${month}'` ).join( ', ' )} )` ]
-        const known = Object.keys( SOURCES ).map( ( prev ) => `'${prev}'` ).join( ', ' )
-        const sourceColumns = Object.entries( SOURCES )
-            .map( ( [ prev, key ] ) => `coalesce( sum( n ) FILTER ( WHERE prev = '${prev}' ), 0 )::BIGINT AS "${key}"` )
-            .join( ', ' )
-        const monthFiles = fromMonths
-            .map( ( month ) => ClickstreamQuery.#quote( { text: ClickstreamQuery.#file( { folder, lang, month } ) } ) )
-            .join( ', ' )
-        const monthPart = fromMonths.length === 0
-            ? []
-            : [ `SELECT month, sum( n )::BIGINT AS total, ${sourceColumns},
-                coalesce( sum( n ) FILTER ( WHERE prev NOT IN ( ${known} ) AND type = 'link' ), 0 )::BIGINT AS "wikipediaLinks",
-                coalesce( sum( n ) FILTER ( WHERE prev NOT IN ( ${known} ) AND type <> 'link' ), 0 )::BIGINT AS "wikipediaOther"
-                FROM read_parquet( [ ${monthFiles} ] ) WHERE curr = $1 GROUP BY month` ]
-        const union = yearPart.concat( monthPart ).join( '\n                UNION ALL\n                ' )
-        const { rows } = await ClickstreamQuery.#read( {
-            connection,
-            sql: `SELECT * FROM ( ${union} ) ORDER BY month`,
-            values: [ article ]
-        } )
-        if( rows.length === 0 ) {
-            const latest = ClickstreamQuery.#file( { folder, lang, month: inRange[ inRange.length - 1 ] } )
-            const { suggestions } = await ClickstreamQuery.#suggest( { connection, file: latest, article } )
+        const latest = inRange[ inRange.length - 1 ]
+        const { id } = await ClickstreamQuery.#articleId( { connection, article } )
+        const notListed = async () => {
+            const { suggestions } = await ClickstreamQuery.#suggest( { connection, month: latest, article } )
 
             return { found: false, missing: 'article', lang, title: article, month: `${first}..${last}`, suggestions }
+        }
+        if( id === null ) {
+            return notListed()
+        }
+
+        const sourceColumns = SOURCES
+            .map( ( [ sourceId, , key ] ) => `coalesce( sum( n ) FILTER ( WHERE prev = ${sourceId} ), 0 )::BIGINT AS "${key}"` )
+            .join( ', ' )
+        const { rows } = await ClickstreamQuery.#read( {
+            connection,
+            sql: `SELECT strftime( month, '%Y-%m' ) AS month, sum( n )::BIGINT AS total, ${sourceColumns},
+                    coalesce( sum( n ) FILTER ( WHERE prev > 0 AND type = 'link' ), 0 )::BIGINT AS "wikipediaLinks",
+                    coalesce( sum( n ) FILTER ( WHERE prev > 0 AND type <> 'link' ), 0 )::BIGINT AS "wikipediaOther"
+                FROM clicks
+                WHERE curr = ${id} AND month BETWEEN ${ClickstreamQuery.#day( { month: first } )} AND ${ClickstreamQuery.#day( { month: last } )}
+                GROUP BY month ORDER BY month`
+        } )
+        if( rows.length === 0 ) {
+            return notListed()
         }
 
         const byMonth = rows
@@ -211,7 +211,6 @@ export class ClickstreamQuery {
                 peakMonth: peak[ 0 ],
                 peakClicks: peak[ 1 ]
             },
-            readFrom: { yearFiles: yearFiles.length, monthFiles: fromMonths.length },
             columns,
             rows: table
         }
@@ -221,39 +220,42 @@ export class ClickstreamQuery {
 
 
     // Where the readers of one article went next in one month.
-    static async nextArticles( { connection, folder, lang, month, title, limit } ) {
+    static async nextArticles( { connection, lang, month, title, limit } ) {
         ClickstreamQuery.#assertLimit( { limit } )
-        const prepared = await ClickstreamQuery.#prepare( { connection, folder, lang, month, title } )
+        const prepared = await ClickstreamQuery.#prepare( { connection, lang, month, title } )
         if( prepared.found === false ) { return prepared }
-        const { file, resolvedMonth, article } = prepared
-        const source = `read_parquet( ${ClickstreamQuery.#quote( { text: file } )} )`
+        const { resolvedMonth, article, id } = prepared
+        const { missing } = await ClickstreamQuery.#missing( { connection, lang, month: resolvedMonth, article, id } )
+        if( missing !== null ) { return missing }
+        const day = ClickstreamQuery.#day( { month: resolvedMonth } )
 
         const { rows: viewRows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT coalesce( sum( n ), 0 ) AS views FROM ${source} WHERE curr = $1`,
-            values: [ article ]
+            sql: `SELECT coalesce( sum( n ), 0 ) AS views FROM clicks WHERE month = ${day} AND curr = ${id}`
         } )
         const { rows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT curr, type, n, count(*) OVER () AS targets, sum( n ) OVER () AS clicks_out
-                FROM ${source} WHERE prev = $1 ORDER BY n DESC, curr LIMIT ${limit}`,
-            values: [ article ]
+            sql: `SELECT curr, type::VARCHAR AS type, n, count(*) OVER () AS targets, sum( n ) OVER () AS clicks_out
+                FROM clicks WHERE month = ${day} AND prev = ${id}
+                ORDER BY n DESC, curr LIMIT ${limit}`
         } )
         const views = Number( viewRows[ 0 ].views )
         if( views === 0 && rows.length === 0 ) {
-            const { suggestions } = await ClickstreamQuery.#suggest( { connection, file, article } )
+            const { suggestions } = await ClickstreamQuery.#suggest( { connection, month: resolvedMonth, article } )
 
             return { found: false, missing: 'article', lang, month: resolvedMonth, title: article, suggestions }
         }
 
+        const { titles } = await ClickstreamQuery.#titles( { connection, ids: rows.map( ( row ) => Number( row.curr ) ) } )
         const clicksOut = rows.length === 0 ? 0 : Number( rows[ 0 ].clicks_out )
         const next = rows
             .map( ( row ) => ( {
-                article: row.curr,
+                article: titles[ Number( row.curr ) ],
                 type: row.type,
                 clicks: Number( row.n ),
                 percent: ClickstreamQuery.#percent( { part: Number( row.n ), whole: clicksOut } )
             } ) )
+            .sort( ( a, b ) => b.clicks - a.clicks || a.article.localeCompare( b.article ) )
 
         const result = {
             found: true,
@@ -272,11 +274,10 @@ export class ClickstreamQuery {
     }
 
 
-    static async #prepare( { connection, folder, lang, month, title } ) {
+    static async #prepare( { connection, lang, month, title } ) {
         ClickstreamQuery.#assertConnection( { connection } )
-        ClickstreamQuery.#assertFolder( { folder } )
         const { article } = ClickstreamQuery.#article( { title, lang } )
-        const { months } = await ClickstreamQuery.months( { connection, folder, lang } )
+        const { months } = await ClickstreamQuery.months( { connection, lang } )
         if( months.length === 0 ) {
             return { found: false, missing: 'language', lang, title: article }
         }
@@ -284,41 +285,58 @@ export class ClickstreamQuery {
         if( !months.includes( resolvedMonth ) ) {
             return { found: false, missing: 'month', lang, month: resolvedMonth, title: article, available: ClickstreamQuery.#available( { months } ) }
         }
-        const file = ClickstreamQuery.#file( { folder, lang, month: resolvedMonth } )
+        const { id } = await ClickstreamQuery.#articleId( { connection, article } )
 
-        return { found: true, file, resolvedMonth, article }
+        return { found: true, resolvedMonth, article, id }
     }
 
 
-    // Year files (<lang>/summary/<YYYY>.parquet) and the months each one covers,
-    // read from the key-value metadata `months` (only the file footers are read).
-    static async #yearFiles( { connection, folder, lang } ) {
-        const pattern = `${folder}/${lang}/summary/*.parquet`
-        const { rows: listed } = await ClickstreamQuery.#read( {
-            connection,
-            sql: `SELECT file FROM glob( ${ClickstreamQuery.#quote( { text: pattern } )} )`
-        } )
-        const files = listed
-            .map( ( row ) => row.file )
-            .filter( ( file ) => YEAR_FILE.test( file ) )
-        if( files.length === 0 ) {
-            return { byMonth: {} }
+    // A title that was never listed in any month has no number.
+    static async #missing( { connection, lang, month, article, id } ) {
+        if( id !== null ) {
+            return { missing: null }
         }
-        const list = files.map( ( file ) => ClickstreamQuery.#quote( { text: file } ) ).join( ', ' )
+        const { suggestions } = await ClickstreamQuery.#suggest( { connection, month, article } )
+
+        return { missing: { found: false, missing: 'article', lang, month, title: article, suggestions } }
+    }
+
+
+    static async #articleId( { connection, article } ) {
         const { rows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT file_name, decode( value ) AS months FROM parquet_kv_metadata( [ ${list} ] ) WHERE decode( key ) = 'months'`
+            sql: 'SELECT id FROM articles WHERE title = $1',
+            values: [ article ]
         } )
-        const byMonth = rows
+        const id = rows.length === 0 ? null : Number( rows[ 0 ].id )
+        if( id !== null && !Number.isInteger( id ) ) {
+            throw new Error( 'CS-QUERY-008: the article table holds an id that is not a whole number' )
+        }
+
+        return { id }
+    }
+
+
+    static async #titles( { connection, ids } ) {
+        if( ids.length === 0 ) {
+            return { titles: {} }
+        }
+        const valid = ids.every( ( id ) => Number.isInteger( id ) )
+        if( !valid ) {
+            throw new Error( 'CS-QUERY-008: the click table holds an id that is not a whole number' )
+        }
+        const { rows } = await ClickstreamQuery.#read( {
+            connection,
+            sql: `SELECT id, title FROM articles WHERE id IN ( ${ids.join( ', ' )} )`
+        } )
+        const titles = rows
             .reduce( ( map, row ) => {
-                String( row.months )
-                    .split( ',' )
-                    .forEach( ( month ) => { map[ month ] = row.file_name } )
+                map[ Number( row.id ) ] = row.title
 
                 return map
             }, {} )
 
-        return { byMonth }
+        return { titles }
     }
 
 
@@ -333,24 +351,26 @@ export class ClickstreamQuery {
     }
 
 
-    // Close titles for a miss: same title in another case, or titles starting with it.
-    static async #suggest( { connection, file, article } ) {
+    // Close titles for a miss that were read in that month: same title in another
+    // case first, then titles starting with it, by clicks.
+    static async #suggest( { connection, month, article } ) {
         const { rows } = await ClickstreamQuery.#read( {
             connection,
-            sql: `SELECT curr, sum( n ) AS clicks FROM read_parquet( ${ClickstreamQuery.#quote( { text: file } )} )
-                WHERE starts_with( lower( curr ), lower( $1 ) )
-                GROUP BY curr ORDER BY ( lower( curr ) = lower( $1 ) ) DESC, clicks DESC, curr LIMIT ${SUGGESTIONS}`,
+            sql: `SELECT a.title, sum( c.n ) AS clicks
+                FROM articles a JOIN clicks c ON c.curr = a.id
+                WHERE starts_with( lower( a.title ), lower( $1 ) ) AND c.month = ${ClickstreamQuery.#day( { month } )}
+                GROUP BY a.title ORDER BY ( lower( a.title ) = lower( $1 ) ) DESC, clicks DESC, a.title LIMIT ${SUGGESTIONS}`,
             values: [ article ]
         } )
-        const suggestions = rows.map( ( row ) => ( { title: row.curr, clicks: Number( row.clicks ) } ) )
+        const suggestions = rows.map( ( row ) => ( { title: row.title, clicks: Number( row.clicks ) } ) )
 
         return { suggestions }
     }
 
 
     static #category( { prev, type } ) {
-        const known = SOURCES[ prev ]
-        const category = known !== undefined ? known : ( type === 'link' ? 'wikipediaLinks' : 'wikipediaOther' )
+        const source = SOURCES.find( ( [ sourceId ] ) => sourceId === prev )
+        const category = source !== undefined ? source[ 2 ] : ( type === 'link' ? 'wikipediaLinks' : 'wikipediaOther' )
 
         return { category }
     }
@@ -382,10 +402,11 @@ export class ClickstreamQuery {
     }
 
 
-    static #file( { folder, lang, month } ) {
-        const file = `${folder}/${lang}/${month}.parquet`
+    // month is checked as YYYY-MM before it reaches here.
+    static #day( { month } ) {
+        const day = `DATE '${month}-01'`
 
-        return file
+        return day
     }
 
 
@@ -399,25 +420,11 @@ export class ClickstreamQuery {
     }
 
 
-    static #quote( { text } ) {
-        const quoted = `'${String( text ).replaceAll( "'", "''" )}'`
-
-        return quoted
-    }
-
-
     static #assertConnection( { connection } ) {
         const valid = connection !== null && typeof connection === 'object'
             && typeof connection.runAndReadAll === 'function'
         if( !valid ) {
             throw new Error( 'CS-QUERY-001: connection must be an open DuckDB connection' )
-        }
-    }
-
-
-    static #assertFolder( { folder } ) {
-        if( typeof folder !== 'string' || !folder.startsWith( '/' ) ) {
-            throw new Error( 'CS-QUERY-002: folder must be the absolute path of the Parquet folder' )
         }
     }
 
