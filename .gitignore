@@ -1,0 +1,17 @@
+node_modules/
+coverage/
+lcov.info
+.DS_Store
+*.log
+
+# Built databases and raw downloads are never committed (raw data lives on an
+# external drive, the built DuckDB in the FlowMCP data folder)
+*.duckdb
+*.duckdb.wal
+*.duckdb.building
+*.duckdb.previous
+*.txt.gz
+*.parquet
+
+# Integration test workspace
+.test-home/
